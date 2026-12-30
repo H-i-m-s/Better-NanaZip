@@ -956,11 +956,14 @@ static DWORD WINAPI SssExtractLoopThread(void *param)
     {
       for (unsigned i = 0; i < a->Paths.Size(); i++)
         SssPostLoopState(a->PanelHwnd, i, 1);
-      ::ExtractArchives(all, firstParent, true, false, a->Ci.WriteZone, true, false, (UInt32)(Int32)-1, true);
-      // Dialog mode: 7zG owns the result; we can't track per-archive
-      // success, so mark everything as done.
+      const HRESULT hr = ::ExtractArchives(all, firstParent, true, false, a->Ci.WriteZone, true, false, (UInt32)(Int32)-1, true);
+      // Dialog mode: 7zG owns the per-archive result, so a started run
+      // marks everything as done; a failed launch marks everything failed.
+      // A cancel (user closed the dialog, or the File Manager exit reclaim
+      // stopped 7zG) leaves every item pending (state 0).
+      const unsigned state = (hr == E_ABORT) ? 0 : (FAILED(hr) ? 3 : 2);
       for (unsigned i = 0; i < a->Paths.Size(); i++)
-        SssPostLoopState(a->PanelHwnd, i, 2);
+        SssPostLoopState(a->PanelHwnd, i, state);
     }
   }
   else
@@ -1002,7 +1005,7 @@ static DWORD WINAPI SssExtractLoopThread(void *param)
       NDir::DeleteFileAlways(us2fs(a->CancelFile)); // drop stale cancel mark
       bool ok = false;
       bool skippedMark = false;
-      bool cancelMark = false;
+      bool cancelled = false; // this item was cancelled
       FString fullPathF;
       FString parentFolder;
       if (NFile::NName::GetFullPath(us2fs(a->Paths[i]), fullPathF) &&
@@ -1021,13 +1024,28 @@ static DWORD WINAPI SssExtractLoopThread(void *param)
           // marked for deletion are removed together at the end.
           NDir::DeleteFileAlways(us2fs(a->OkFile));
           NDir::DeleteFileAlways(us2fs(a->DelFile)); // this archive's delete mark
-          ::ExtractArchives(single, fs2us(parentFolder), true, false, a->Ci.WriteZone, true, false, batchMode, true, true, true);
-          ok = SssReadOkFile(a->OkFile);
-          cancelMark = SssReadCancelFile(a->CancelFile);
-          if (ok && SssReadDelFile(a->DelFile))
-            okPaths.Add(fs2us(fullPathF)); // marked for deletion
-          if (batchMode == (UInt32)(Int32)-1)
-            batchMode = SssReadOwTempFile(a->OwTempFile); // "to all" answer
+          const HRESULT hr = ::ExtractArchives(single, fs2us(parentFolder), true, false, a->Ci.WriteZone, true, false, batchMode, true, true, true);
+          // A cancel (user closed the dialog, or the File Manager exit
+          // reclaim stopped 7zG) reads no marker: the archive stays pending.
+          // A failed launch leaves ok false and adds nothing: no marker is
+          // consumed, the loop counts the archive as failed and stops the
+          // one-by-one sequence.
+          if (hr == E_ABORT)
+            cancelled = true;
+          else if (SUCCEEDED(hr))
+          {
+            // The cancel mark wins: a cancelled dialog reads no success /
+            // delete / overwrite mark and adds nothing to okPaths.
+            cancelled = SssReadCancelFile(a->CancelFile);
+            if (!cancelled)
+            {
+              ok = SssReadOkFile(a->OkFile);
+              if (ok && SssReadDelFile(a->DelFile))
+                okPaths.Add(fs2us(fullPathF)); // marked for deletion
+              if (batchMode == (UInt32)(Int32)-1)
+                batchMode = SssReadOwTempFile(a->OwTempFile); // "to all" answer
+            }
+          }
         }
         else
         {
@@ -1037,20 +1055,58 @@ static DWORD WINAPI SssExtractLoopThread(void *param)
           if (!a->PasswordSessionId.IsEmpty())
             NDir::DeleteFileAlways(us2fs(a->SkipFile));   // this archive's skip mark
           SssBatchFlowDiagLog(L"[Q4-FM] ExtractArchives begin");
-          ::ExtractArchives(single, fs2us(parentFolder), false, false, a->Ci.WriteZone, true, false, batchMode, true, true, false, UString(), a->PasswordSessionId);
+          const HRESULT hr = ::ExtractArchives(single, fs2us(parentFolder), false, false, a->Ci.WriteZone, true, false, batchMode, true, true, false, UString(), a->PasswordSessionId);
           SssBatchFlowDiagLog(L"[Q4-FM] ExtractArchives returned");
-          ok = SssReadOkFile(a->OkFile);
-          cancelMark = SssReadCancelFile(a->CancelFile);
-          if (!ok && !a->PasswordSessionId.IsEmpty())
-            skippedMark = SssReadSkipFile(a->SkipFile);
-          SssBatchFlowDiagLog(ok ? L"[Q4-FM] archive outcome=ok"
-              : (skippedMark ? L"[Q4-FM] archive outcome=skipped"
-                  : L"[Q4-FM] archive outcome=failed"));
-          if (batchMode == (UInt32)(Int32)-1)
-            batchMode = SssReadOwTempFile(a->OwTempFile);
+          if (hr == E_ABORT)
+          {
+            // Cancel (user closed the dialog, or the File Manager exit
+            // reclaim stopped 7zG): no marker is read, the archive stays
+            // pending and the batch stops.
+            SssBatchFlowDiagLog(L"[Q4-FM] archive outcome=cancelled");
+            cancelled = true;
+          }
+          else if (SUCCEEDED(hr))
+          {
+            // The cancel mark wins: a cancelled dialog reads no success /
+            // skip / overwrite mark and is not logged as failed.
+            cancelled = SssReadCancelFile(a->CancelFile);
+            if (cancelled)
+              SssBatchFlowDiagLog(L"[Q4-FM] archive outcome=cancelled");
+            else
+            {
+              ok = SssReadOkFile(a->OkFile);
+              if (!ok && !a->PasswordSessionId.IsEmpty())
+                skippedMark = SssReadSkipFile(a->SkipFile);
+              SssBatchFlowDiagLog(ok ? L"[Q4-FM] archive outcome=ok"
+                  : (skippedMark ? L"[Q4-FM] archive outcome=skipped"
+                      : L"[Q4-FM] archive outcome=failed"));
+              if (batchMode == (UInt32)(Int32)-1)
+                batchMode = SssReadOwTempFile(a->OwTempFile);
+            }
+          }
+          else
+          {
+            // Launch failed: no ok / delete / skip / cancel mark belongs to
+            // this archive; count it as failed and continue the batch.
+            SssBatchFlowDiagLog(L"[Q4-FM] archive outcome=launch failed");
+          }
         }
       }
-      SssPostLoopState(a->PanelHwnd, i, ok ? 2 : (skippedMark ? 4 : 3));
+      // A cancel wins over the success / failed state and over deletion:
+      // the item stays pending (state 0), is not counted and is not
+      // collected for deletion. This covers the cancel mark 7zG wrote for a
+      // cancelled dialog and a cancel reported by ExtractArchives itself
+      // (user closed the whole-batch dialog, or the File Manager exit
+      // reclaim stopped 7zG).
+      SssPostLoopState(a->PanelHwnd, i,
+          cancelled ? 0 : (ok ? 2 : (skippedMark ? 4 : 3)));
+      if (cancelled)
+      {
+        // Not a failure, and no summary for a cancelled run. A cancel
+        // stops the whole run, in both modes.
+        wasCancelled = true;
+        break;
+      }
       if (ok)
       {
         done++;
@@ -1063,19 +1119,11 @@ static DWORD WINAPI SssExtractLoopThread(void *param)
         // archive and continue with the next one.
         skipped++;
       }
-      else if (cancelMark)
-      {
-        // 7zG was cancelled (dialog closed, or the File Manager went
-        // away while it ran): not a failure, and no summary for a
-        // cancelled run. A cancel stops the whole run, in both modes.
-        wasCancelled = true;
-        break;
-      }
       else
       {
         failed++;
         if (a->OneByOne)
-          break; // one-by-one: a cancel or failure stops the sequence
+          break; // one-by-one: a failure stops the sequence
       }
     }
     NDir::DeleteFileAlways(us2fs(a->OwTempFile));
@@ -1091,15 +1139,24 @@ static DWORD WINAPI SssExtractLoopThread(void *param)
       NDir::DeleteFileAlways(us2fs(a->DlgFile));
     if (a->OneByOne && !a->DelFile.IsEmpty())
       NDir::DeleteFileAlways(us2fs(a->DelFile));
+    // The panel window may be gone now (destroyed while the session was
+    // being torn down): the File Manager is closing, so this is a cancel -
+    // no source archive is deleted and no summary is shown.
+    if (!::IsWindow(a->PanelHwnd))
+      wasCancelled = true;
     // Delete the marked archives together, in one shot, after the whole
-    // run has finished (single Recycle Bin operation).
-    if (a->OneByOne)
+    // run has finished (single Recycle Bin operation). A cancelled run
+    // (dialog closed, File Manager exit) deletes no source archive.
+    if (!wasCancelled)
     {
-      if (!okPaths.IsEmpty())
+      if (a->OneByOne)
+      {
+        if (!okPaths.IsEmpty())
+          SssDeleteBatchArchives(okPaths, a->DeletePermanently);
+      }
+      else if (a->DeleteAfter && !okPaths.IsEmpty())
         SssDeleteBatchArchives(okPaths, a->DeletePermanently);
     }
-    else if (a->DeleteAfter && !okPaths.IsEmpty())
-      SssDeleteBatchArchives(okPaths, a->DeletePermanently);
     // Only report a summary when at least one archive was actually
     // processed and the run was not cancelled. If the run was cancelled
     // or interrupted (dialog closed without extracting, File Manager

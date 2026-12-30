@@ -27,6 +27,7 @@
 
 #include "ZipRegistry.h"
 #include "CompressCall.h"
+#include "ExitCode.h"
 
 using namespace NWindows;
 
@@ -139,36 +140,76 @@ static void ErrorMessageHRESULT(HRESULT res, LPCWSTR s = NULL)
 // Child 7zG registry. The File Manager starts 7zG with CProcess::Create
 // and usually blocks waiting for it; when the main window closes while a
 // dialog is still up, that 7zG would otherwise keep its window (and
-// taskbar icon) alive with nobody to close it. Every created 7zG handle
-// is registered here and reclaimed on exit: first a polite WM_CLOSE to
-// every top-level window of the process (the 7zG dialogs treat WM_CLOSE
-// as cancel), then a short grace period, then a hard kill. The registry
-// is mutex-protected because the batch extraction loop starts 7zG
-// processes from a background thread.
+// taskbar icon) alive with nobody to close it. Every 7zG the File Manager
+// starts is registered here and reclaimed on exit: first a polite WM_CLOSE
+// to every top-level window of the process (the 7zG dialogs treat WM_CLOSE
+// as cancel), then a short grace period, then a hard kill. The registry is
+// mutex-protected because the batch extraction loop starts 7zG processes
+// from a background thread. It owns a DuplicateHandle copy, never the
+// handle the caller waits on, so the reclaim never closes a handle under a
+// running wait. Entries are removed by registration id: a closed handle
+// value can be reused by a later child.
+struct SssChildProcessEntry
+{
+  unsigned Id;
+  HANDLE Handle;
+  DWORD ProcessId;
+};
 static std::mutex g_SssChildProcessesMutex;
-static CRecordVector<HANDLE> g_SssChildProcesses;
+static CRecordVector<SssChildProcessEntry> g_SssChildProcesses;
+static unsigned g_SssChildProcessNextId = 1;
+static bool g_SssShutdownStarted = false; // protected by the mutex
 
-static void SssRegisterChildProcess(HANDLE process)
+// Takes ownership of 'process' (the registry's own duplicate) on success.
+// Returns the registration id, or 0 when the registry did not take the
+// handle (the caller keeps it then): no id could be assigned, the File
+// Manager exit reclaim already started (late entries are refused so none
+// can be stranded in the registry after the last pass), or the entry could
+// not be stored. Never throws: an allocation failure must not unwind the
+// caller's wait, which has to keep the shared mapping alive for the
+// running child.
+static unsigned SssRegisterChildProcess(HANDLE process, DWORD processId)
 {
   std::lock_guard<std::mutex> lock(g_SssChildProcessesMutex);
-  g_SssChildProcesses.Add(process);
+  if (g_SssShutdownStarted)
+    return 0;
+  const unsigned id = g_SssChildProcessNextId++;
+  if (id == 0)
+    return 0;
+  try
+  {
+    SssChildProcessEntry entry;
+    entry.Id = id;
+    entry.Handle = process;
+    entry.ProcessId = processId;
+    g_SssChildProcesses.Add(entry);
+  }
+  catch (...)
+  {
+    return 0;
+  }
+  return id;
 }
 
-// Returns true when the handle was still registered (i.e. not already
-// reclaimed by the shutdown path), so the caller knows whether it may
-// still CloseHandle it.
-static bool SssUnregisterChildProcess(HANDLE process)
+// Removes the registration and closes the registry's handle. Does nothing
+// when the shutdown reclaim already took the entry.
+static void SssUnregisterChildProcess(unsigned id)
 {
-  std::lock_guard<std::mutex> lock(g_SssChildProcessesMutex);
-  FOR_VECTOR (i, g_SssChildProcesses)
+  HANDLE handle = NULL;
   {
-    if (g_SssChildProcesses[i] == process)
+    std::lock_guard<std::mutex> lock(g_SssChildProcessesMutex);
+    FOR_VECTOR (i, g_SssChildProcesses)
     {
-      g_SssChildProcesses.Delete(i);
-      return true;
+      if (g_SssChildProcesses[i].Id == id)
+      {
+        handle = g_SssChildProcesses[i].Handle;
+        g_SssChildProcesses.Delete(i);
+        break;
+      }
     }
   }
-  return false;
+  if (handle != NULL)
+    ::CloseHandle(handle);
 }
 
 struct SssChildProcessEnumContext
@@ -189,9 +230,29 @@ static BOOL CALLBACK SssCloseChildWindowProc(HWND hwnd, LPARAM lParam)
   return TRUE;
 }
 
-static unsigned SssReclaimChildProcessesOnce()
+// Stops one child: polite WM_CLOSE first (the 7zG dialogs treat WM_CLOSE as
+// cancel: progress dialog ModernCancel, classic dialog EndDialog(IDCANCEL)),
+// then a short grace period, then a hard kill as a last resort. No registry
+// mutex is held while this waits.
+static void SssReclaimChildProcess(HANDLE process, DWORD processId)
 {
-  CRecordVector<HANDLE> processes;
+  if (::WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+    return; // already exited
+  SssChildProcessEnumContext ctx;
+  ctx.ProcessId = processId;
+  if (ctx.ProcessId != 0)
+  {
+    ::EnumWindows(SssCloseChildWindowProc, reinterpret_cast<LPARAM>(&ctx));
+  }
+  if (::WaitForSingleObject(process, 3000) == WAIT_TIMEOUT)
+  {
+    ::TerminateProcess(process, 1);
+  }
+}
+
+static void SssReclaimChildProcessesOnce()
+{
+  CRecordVector<SssChildProcessEntry> processes;
   {
     std::lock_guard<std::mutex> lock(g_SssChildProcessesMutex);
     processes = g_SssChildProcesses;
@@ -199,51 +260,42 @@ static unsigned SssReclaimChildProcessesOnce()
   }
   FOR_VECTOR (i, processes)
   {
-    HANDLE process = processes[i];
-    if (::WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
-    {
-      // Already exited: just drop the handle.
-      ::CloseHandle(process);
-      continue;
-    }
-    // Polite close: the 7zG dialogs treat WM_CLOSE as cancel (progress
-    // dialog: ModernCancel; classic dialog: EndDialog(IDCANCEL)).
-    SssChildProcessEnumContext ctx;
-    ctx.ProcessId = ::GetProcessId(process);
-    if (ctx.ProcessId != 0)
-    {
-      ::EnumWindows(SssCloseChildWindowProc, reinterpret_cast<LPARAM>(&ctx));
-    }
-    // Grace period, then hard kill as a last resort.
-    if (::WaitForSingleObject(process, 3000) == WAIT_TIMEOUT)
-    {
-      ::TerminateProcess(process, 1);
-    }
-    ::CloseHandle(process);
+    SssReclaimChildProcess(processes[i].Handle, processes[i].ProcessId);
+    ::CloseHandle(processes[i].Handle);
   }
-  return processes.Size();
 }
 
 // Called when the File Manager is about to exit: close every 7zG it
-// started. A second pass after a short pause covers the race where the
-// batch extraction thread (already noticing the destroyed panel window)
-// registers one last child while the first pass runs. With no children
-// open the function returns immediately, so a plain File Manager close is
-// not slowed down.
+// started. The flag is set under the registry mutex before the only pass,
+// so registration refuses children from this point on; a child created
+// between Create and registration is reclaimed by the thread that started
+// it (see Call7zGui). With no children open the function returns
+// immediately, so a plain File Manager close is not slowed down.
 void SssShutdownChildProcesses()
 {
-  if (SssReclaimChildProcessesOnce() == 0)
-    return;
-  ::Sleep(300);
+  {
+    std::lock_guard<std::mutex> lock(g_SssChildProcessesMutex);
+    g_SssShutdownStarted = true;
+  }
   SssReclaimChildProcessesOnce();
+}
+
+// True once the File Manager exit reclaim started. A child ended by that
+// reclaim is not a launch failure: the call is cancelled silently (no new
+// error box, no summary) while the File Manager closes.
+static bool SssIsChildReclaimStarted()
+{
+  std::lock_guard<std::mutex> lock(g_SssChildProcessesMutex);
+  return g_SssShutdownStarted;
 }
 // **************** SSS Modification End ****************
 
 // Waits for the 7zG process to exit while pumping the message queue:
 // without this, the File Manager UI thread blocks in WaitForSingleObject
 // and the window goes "Not Responding" whenever 7zG keeps a modal dialog
-// (the extract dialog) open for a while.
-static void SssWaitWithMessagePump(HANDLE handle)
+// (the extract dialog) open for a while. The wait result is returned so a
+// failed wait is reported instead of spinning forever.
+static HRESULT SssWaitWithMessagePump(HANDLE handle)
 {
   for (;;)
   {
@@ -251,7 +303,11 @@ static void SssWaitWithMessagePump(HANDLE handle)
         1, &handle, FALSE, INFINITE, QS_ALLINPUT);
     if (wait == WAIT_OBJECT_0)
     {
-      break; // the process exited
+      return S_OK; // the process exited
+    }
+    if (wait == WAIT_FAILED)
+    {
+      return HRESULT_FROM_WIN32(::GetLastError());
     }
     MSG msg;
     while (::PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
@@ -260,6 +316,41 @@ static void SssWaitWithMessagePump(HANDLE handle)
       ::DispatchMessageW(&msg);
     }
   }
+}
+
+// The child opens the archive map event while parsing the map switch and
+// signals it when it stops using the mapping: CEventSetEnd signals even
+// when the map fails to parse, so the event only means the mapping is no
+// longer used, not that the extraction succeeded. A child that ends
+// without that signal never took the request, and its exit code is not a
+// success: 0 or 7zG's own result codes (below 256) mean the work never
+// ran; an NTSTATUS exception (high bit set, e.g. STATUS_ORDINAL_NOT_FOUND
+// from a DLL load failure) or a larger Win32 error code is the failure.
+// The HRESULT never carries the command line, a password or a path.
+static HRESULT SssHResultFromChildExitBeforeHandshake(HANDLE processHandle)
+{
+  DWORD exitCode = 0;
+  if (!::GetExitCodeProcess(processHandle, &exitCode))
+    return HRESULT_FROM_WIN32(::GetLastError());
+  if (exitCode & 0x80000000u)
+  {
+    // A pre-handshake exit code that happens to equal E_ABORT is not a
+    // cancel: the child never reached the handover, so keep it a failure.
+    if (exitCode == (DWORD)E_ABORT)
+      return HRESULT_FROM_WIN32(ERROR_PROCESS_ABORTED);
+    return (HRESULT)exitCode; // NTSTATUS exception or HRESULT
+  }
+  if (exitCode > 0xFF)
+    return HRESULT_FROM_WIN32(exitCode); // Win32 startup error code
+  return HRESULT_FROM_WIN32(ERROR_PROCESS_ABORTED);
+}
+
+// A cancelled call: either the user stopped the 7zG dialog after the map
+// event (NExitCode::kUserBreak), or the File Manager exit reclaim stopped
+// the child before that event. Silent by design: no error box, no summary.
+static bool SssIsCancelled(HRESULT result)
+{
+  return result == E_ABORT;
 }
 
 // SSS Modification: waitProcessAfterEvent / shellHostMode.
@@ -276,7 +367,8 @@ static HRESULT Call7zGui(const UString &params,
     bool waitFinish,
     NSynchronization::CBaseEvent *event,
     bool waitProcessAfterEvent = true,
-    bool shellHostMode = false)
+    bool shellHostMode = false,
+    bool reportExtractCancel = false)
 {
   UString imageName = fs2us(NWindows::NDLL::GetModuleDirPrefix());
   imageName += k7zGui;
@@ -307,67 +399,163 @@ static HRESULT Call7zGui(const UString &params,
       fullParams += sspid;
   }
 
+  // The File Manager exit reclaim already started: do not start another
+  // 7zG (the extraction loop would otherwise launch the next archive after
+  // the reclaim pass ran).
+  if (!shellHostMode && SssIsChildReclaimStarted())
+    return E_ABORT;
+
   CProcess process;
   const WRes wres = process.Create(imageName, fullParams, NULL); // curDir);
   if (wres != 0)
   {
-    HRESULT hres = HRESULT_FROM_WIN32(wres);
-    ErrorMessageHRESULT(hres, imageName);
-    return hres;
+    // The caller reports the failure (one message box per failed call).
+    return HRESULT_FROM_WIN32(wres);
   }
 
-  // Register the handle so a File Manager exit can reclaim this 7zG.
-  // Call7zGui owns the handle from here on (process.Detach keeps the
-  // stack object from closing it).
-  HANDLE processHandle = process.Detach();
-  SssRegisterChildProcess(processHandle);
+  // The original handle stays owned by CProcess (implicit HANDLE borrow)
+  // and is closed when this function returns, after the wait. The File
+  // Manager shutdown registry gets a duplicate of its own, so its reclaim
+  // never closes the handle a wait is running on; the shell host has no
+  // such reclaim. CHandle owns the duplicate until the registry took it.
+  const HANDLE processHandle = process;
+  unsigned childId = 0;
+  if (!shellHostMode)
+  {
+    HANDLE reclaimHandle = NULL;
+    if (::DuplicateHandle(::GetCurrentProcess(), processHandle,
+        ::GetCurrentProcess(), &reclaimHandle, 0, FALSE,
+        DUPLICATE_SAME_ACCESS))
+    {
+      CHandle duplicate;
+      duplicate.Attach(reclaimHandle);
+      const DWORD childPid = ::GetProcessId(processHandle);
+      childId = SssRegisterChildProcess(reclaimHandle, childPid);
+      if (childId != 0)
+        duplicate.Detach(); // the registry owns the duplicate now
+      else if (SssIsChildReclaimStarted())
+      {
+        // The exit reclaim started between Create and registration and
+        // refuses late entries: stop this child here, outside the registry
+        // mutex, so it is not left behind. The wait below ends cancelled.
+        SssReclaimChildProcess(reclaimHandle, childPid);
+      }
+    }
+    else if (SssIsChildReclaimStarted())
+    {
+      // No duplicate, but the exit reclaim already started: stop this
+      // late child through the borrowed original handle
+      // (SssReclaimChildProcess never closes it). CProcess keeps owning
+      // the handle and the wait below still runs on it.
+      SssReclaimChildProcess(processHandle, ::GetProcessId(processHandle));
+    }
+    // A failed duplicate or registration only means the File Manager exit
+    // will not reclaim this child; the wait still runs, so the caller's
+    // shared mapping stays alive while 7zG uses it.
+  }
+
+  HRESULT result = S_OK;
+  bool processExited = false;
+  bool handshakeDone = false; // the map event was seen signalled
 
   if (waitFinish)
   {
-    SssWaitWithMessagePump(processHandle);
+    // Wait for 7zG to exit (pumping messages, see above); the map event is
+    // checked below.
+    result = SssWaitWithMessagePump(processHandle);
+    processExited = (result == S_OK);
   }
   else if (event != NULL)
   {
     HANDLE handles[] = { processHandle, *event };
-    ::WaitForMultipleObjects(ARRAY_SIZE(handles), handles, FALSE, INFINITE);
-    // SSS: shell extension host - the event only signals that 7zG parsed
-    // the archive map. Waiting for the process to exit here would block
-    // the explorer.exe UI thread for the whole extraction, so return as
-    // the original 7-Zip does. 7zG keeps running on its own and manages
-    // its dialogs (progress, password page) by itself.
-    if (!waitProcessAfterEvent)
+    const DWORD wait = ::WaitForMultipleObjects(
+        ARRAY_SIZE(handles), handles, FALSE, INFINITE);
+    if (wait == WAIT_FAILED)
     {
-      // No File Manager shutdown path exists in this host to reclaim the
-      // handle later, so drop it now. Closing the handle does not stop
-      // 7zG.
-      if (SssUnregisterChildProcess(processHandle))
-        ::CloseHandle(processHandle);
-      return S_OK;
+      result = HRESULT_FROM_WIN32(::GetLastError());
     }
-    // The event only signals that 7zG parsed the archive map; it may
-    // still be extracting every archive (or showing its dialog). Wait for
-    // the process to really exit so the batch password session stays
-    // alive for all of them - while pumping messages so the File Manager
-    // window stays responsive.
-    SssWaitWithMessagePump(processHandle);
+    else if (wait == WAIT_OBJECT_0)
+    {
+      // The process handle has the lower index, so it is reported even when
+      // both handles are signalled. The event is checked below: a signalled
+      // event (quick success) is not a failure, an exit without it ended
+      // before the mapping was released.
+      processExited = true;
+    }
+    else
+    {
+      // The map event was signalled: 7zG stopped using the archive map
+      // (not a success signal).
+      handshakeDone = true;
+      // Shell extension host: waiting for the process would block the
+      // explorer.exe UI thread, so return as original 7-Zip does; 7zG
+      // manages its own dialogs. Closing our handle does not stop 7zG.
+      if (waitProcessAfterEvent)
+      {
+        // Wait for 7zG to really exit so the batch password session stays
+        // alive for all archives, pumping messages to keep the File Manager
+        // responsive. A non-zero exit code after the signal (user cancel,
+        // 7zG's own error) is 7zG's result, not reported here; only the
+        // explicit user break is recognised as a cancel below.
+        result = SssWaitWithMessagePump(processHandle);
+        processExited = (result == S_OK);
+      }
+    }
   }
   else
   {
-    // Nobody waits on this one (benchmark): keep the handle registered so
-    // the shutdown path can still reclaim it when the File Manager exits.
+    // Nobody waits on this one (benchmark): the registry duplicate keeps
+    // it reclaimable at File Manager exit; CProcess closes the original
+    // handle on return.
     return S_OK;
   }
 
-  // 7zG has exited: the shutdown path only needs live processes, so drop
-  // the handle now instead of accumulating exited ones. When the handle is
-  // no longer registered, the exit-time reclaim already closed it (the
-  // File Manager window was closed while we were waiting for this 7zG),
-  // so it must not be closed twice.
-  if (SssUnregisterChildProcess(processHandle))
+  // The File Manager exit reclaim started while this call had a child in
+  // flight: the reclaim flag is set before the child is stopped, so a
+  // child it ended (before or after the map event) always lands here with
+  // the flag already set, in every branch that saw the process end
+  // (waitFinish, or the process handle reported by WaitForMultipleObjects).
+  // Such a call is a silent cancel: not S_OK, not a launch failure, no
+  // summary; the caller keeps its shared mapping until the wait above
+  // returned.
+  if (result == S_OK && !shellHostMode && processExited &&
+      SssIsChildReclaimStarted())
+    result = E_ABORT;
+
+  // An exited child with no map event signal never released the mapping:
+  // the request did not run (startup exception or exit 0 without any
+  // work), so the exit code is a failure.
+  if (result == S_OK && processExited && !handshakeDone && event != NULL)
   {
-    ::CloseHandle(processHandle);
+    const DWORD eventWait = ::WaitForSingleObject(*event, 0);
+    if (eventWait == WAIT_FAILED)
+      result = HRESULT_FROM_WIN32(::GetLastError());
+    else if (eventWait == WAIT_OBJECT_0)
+      handshakeDone = true; // quick completion: event signalled at exit
+    else
+      result = SssHResultFromChildExitBeforeHandshake(processHandle);
   }
-  return S_OK;
+
+  // User cancel of the whole-batch dialog: 7zG stops using the map (map
+  // event) and exits with NExitCode::kUserBreak without writing the loop's
+  // per-archive cancel mark. Only the File Manager's extraction call that
+  // saw the handover and the process end reads that exit code;
+  // compression, test and checksum keep their own exit handling, and the
+  // shell host never waits for 7zG.
+  if (result == S_OK && reportExtractCancel && !shellHostMode &&
+      handshakeDone && processExited)
+  {
+    DWORD exitCode = 0;
+    if (::GetExitCodeProcess(processHandle, &exitCode) &&
+        exitCode == (DWORD)NExitCode::kUserBreak)
+      result = E_ABORT;
+  }
+
+  // Release the registry duplicate (if the reclaim did not take it); the
+  // original handle is closed by CProcess on return.
+  if (childId != 0)
+    SssUnregisterChildProcess(childId);
+  return result;
 }
 
 static void AddLagePagesSwitch(UString &params)
@@ -587,15 +775,20 @@ HRESULT CompressFiles(
   }
 
   // SSS: shellHostMode keyed wait policy - a shell extension call only
-  // waits for the archive map event and drops the child handle (see
-  // Call7zGui); the File Manager keeps waiting for 7zG.
-  return Call7zGui(params,
+  // waits for the archive map event and closes its own handle on return
+  // (see Call7zGui); the File Manager keeps waiting for 7zG. A failed
+  // launch is reported here, once (Call7zGui only returns the HRESULT);
+  // a cancelled call (user break or File Manager exit) stays silent.
+  const HRESULT result = Call7zGui(params,
       // (arcPathPrefix.IsEmpty()? 0: (LPCWSTR)arcPathPrefix),
       waitFinish, &event, !shellHostMode, shellHostMode);
+  if (FAILED(result) && !SssIsCancelled(result))
+    ErrorMessageHRESULT(result);
+  return result;
   MY_TRY_FINISH
 }
 
-static void ExtractGroupCommand(const UStringVector &arcPaths, UString &params, bool isHash, bool waitFinish, bool waitProcessAfterEvent = true, bool shellHostMode = false)
+static HRESULT ExtractGroupCommand(const UStringVector &arcPaths, UString &params, bool isHash, bool waitFinish, bool waitProcessAfterEvent = true, bool shellHostMode = false, bool reportExtractCancel = false)
 {
   AddLagePagesSwitch(params);
   params += (isHash ? kHashIncludeSwitches : kArcIncludeSwitches);
@@ -603,12 +796,39 @@ static void ExtractGroupCommand(const UStringVector &arcPaths, UString &params, 
   NSynchronization::CManualResetEvent event;
   HRESULT result = CreateMap(arcPaths, fileMapping, event, params);
   if (result == S_OK)
-    result = Call7zGui(params, waitFinish, &event, waitProcessAfterEvent, shellHostMode);
-  if (result != S_OK)
-    ErrorMessageHRESULT(result);
+    result = Call7zGui(params, waitFinish, &event, waitProcessAfterEvent, shellHostMode, reportExtractCancel);
+  // The failure goes back to the caller, which reports it once.
+  return result;
 }
 
 // **************** NanaZip Modification Start ****************
+// Path of the per-batch result file written by 7zG; empty when the temp
+// path is unavailable or does not fit into MAX_PATH (GetTempPathW then
+// returns the required size and truncates the buffer).
+static UString SssBatchResultPath(const UString &sessionId)
+{
+  wchar_t temp[MAX_PATH];
+  const DWORD len = ::GetTempPathW(MAX_PATH, temp);
+  if (len == 0 || len >= MAX_PATH)
+    return UString();
+  UString path(temp);
+  path += L"sss_batch_result_";
+  path += sessionId;
+  path += L".txt";
+  return path;
+}
+
+// Drops the per-batch result file without interpreting it (failed launch
+// or silent per-archive run). No-op for an empty session id.
+static void SssRemoveBatchResultFile(const UString &sessionId)
+{
+  if (sessionId.IsEmpty())
+    return;
+  const UString path = SssBatchResultPath(sessionId);
+  if (!path.IsEmpty())
+    NFile::NDir::DeleteFileAlways(us2fs(path));
+}
+
 // Reads the per-batch result file written by 7zG (one UTF-16 line per
 // archive: <code>\t<path>, 0 = extracted, 1 = skipped, 2 = failed) and
 // shows the summary, naming the archives that were skipped because no
@@ -616,15 +836,7 @@ static void ExtractGroupCommand(const UStringVector &arcPaths, UString &params, 
 static void SssShowBatchResultSummary(const UString &sessionId,
     unsigned total)
 {
-  wchar_t temp[MAX_PATH];
-  UString path;
-  if (::GetTempPathW(MAX_PATH, temp) != 0)
-  {
-    path = temp;
-    path += L"sss_batch_result_";
-    path += sessionId;
-    path += L".txt";
-  }
+  const UString path = SssBatchResultPath(sessionId);
   if (path.IsEmpty())
     return;
   HANDLE h = ::CreateFileW(path, GENERIC_READ,
@@ -717,10 +929,22 @@ static void SssShowBatchResultSummary(const UString &sessionId,
 }
 
 // void ExtractArchives(const UStringVector &arcPaths, const UString &outFolder, bool showDialog, bool elimDup, UInt32 writeZone);
-void ExtractArchives(const UStringVector &arcPaths, const UString &outFolder, bool showDialog, bool elimDup, UInt32 writeZone, bool smartExtract, bool openFolder, UInt32 overwriteMode, bool waitFinish, bool suppressDelete, bool useDlgState, const UString &releaseBeforeDeleteMarker, const UString &passwordSessionId, bool forceDeleteAfter, bool shellHostMode)
+// SSS Modification: returns S_OK once 7zG was started and signalled the
+// archive map event (mapping no longer used; not an extraction success
+// signal), or the failure HRESULT when 7zG could not be started or ended
+// before that signal (exit code 0 included). The error message carries
+// only the HRESULT. IExplorerCommand::Invoke passes the failure on.
+// E_ABORT: cancelled, not failed - the user closed the 7zG dialog after
+// the handover, or the File Manager exit reclaim stopped 7zG; reported
+// without an error box and without a summary.
+HRESULT ExtractArchives(const UStringVector &arcPaths, const UString &outFolder, bool showDialog, bool elimDup, UInt32 writeZone, bool smartExtract, bool openFolder, UInt32 overwriteMode, bool waitFinish, bool suppressDelete, bool useDlgState, const UString &releaseBeforeDeleteMarker, const UString &passwordSessionId, bool forceDeleteAfter, bool shellHostMode)
 // **************** NanaZip Modification End ****************
 {
   MY_TRY_BEGIN
+  // No archive paths: nothing was selected to extract. Report it instead
+  // of starting 7zG with an empty map and claiming success.
+  if (arcPaths.IsEmpty())
+    return E_INVALIDARG;
   // Batch password session: when this call extracts more than one archive
   // and automatic lookup is enabled (and no session id was passed in),
   // start a session whose prefetch thread reads the password book once and
@@ -829,40 +1053,58 @@ void ExtractArchives(const UStringVector &arcPaths, const UString &outFolder, bo
     params += kShowDialogSwitch;
   SssFmDiagLog(L"[Q4-FM] ExtractGroupCommand begin");
   // SSS: only the File Manager host waits for 7zG to exit (batch session
-  // lifetime). A shell extension call returns as soon as 7zG parsed the
-  // archive map, so explorer.exe stays responsive.
-  ExtractGroupCommand(arcPaths, params, false, waitFinish,
+  // lifetime). A shell extension call returns as soon as the map event
+  // fires, so explorer.exe stays responsive; a failed launch is still
+  // returned (IExplorerCommand::Invoke hands it to Explorer).
+  const HRESULT result = ExtractGroupCommand(arcPaths, params, false, waitFinish,
       !shellHostMode, // waitProcessAfterEvent
-      shellHostMode);
-  SssFmDiagLog(L"[Q4-FM] 7zG finished");
+      shellHostMode,
+      true); // reportExtractCancel: whole-batch dialog kUserBreak is a cancel
+  if (SssIsCancelled(result))
+    SssFmDiagLog(L"[Q4-FM] 7zG cancelled"); // user break or exit reclaim
+  else if (FAILED(result))
+    SssFmDiagLog(L"[Q4-FM] 7zG launch failed");
+  else if (shellHostMode)
+    SssFmDiagLog(L"[Q4-FM] 7zG handover"); // returned at the map event
+  else
+    SssFmDiagLog(L"[Q4-FM] 7zG wait returned"); // 7zG process exited
   // batchScope (if any) is destroyed here: the scope destructor stops the
   // session and joins the prefetch/pipe threads. The trace marks each
   // joined stage so a hang can be attributed to the exact thread.
   batchScope.reset();
   SssFmDiagLog(L"[Q4-FM] session cleaned");
+  if (FAILED(result))
+  {
+    // 7zG never took the request (could not be started, or ended before
+    // the map event), or the run was cancelled (user closed the dialog, or
+    // the File Manager exit reclaim stopped it): there is no per-archive
+    // result, so drop the result file. A cancel stays silent; a
+    // launch/wait failure is reported instead of a success summary.
+    SssRemoveBatchResultFile(effectiveSessionId);
+    if (!SssIsCancelled(result))
+      ErrorMessageHRESULT(result);
+    return result;
+  }
+  // The File Manager exit reclaim may have started while batchScope was
+  // being destroyed: drop the summary, the call ends as a silent cancel.
+  if (!shellHostMode && SssIsChildReclaimStarted())
+  {
+    SssRemoveBatchResultFile(effectiveSessionId);
+    return E_ABORT;
+  }
   // **************** NanaZip Modification Start ****************
   // Multi-archive dialog path: 7zG wrote one result line per archive
   // (extracted / skipped / failed); show the summary here, naming the
-  // archives that were skipped for lack of a verifying password.
+  // archives that were skipped for lack of a verifying password. The silent
+  // one-by-one path (loop in PanelOperations) reports its own summary, so
+  // just drop the result file written by 7zG.
   if (showDialog && !effectiveSessionId.IsEmpty())
     SssShowBatchResultSummary(effectiveSessionId, arcPaths.Size());
-  else if (!effectiveSessionId.IsEmpty())
-  {
-    // Silent one-by-one path: the loop in PanelOperations reports its own
-    // summary, so just drop the result file written by 7zG.
-    wchar_t temp[MAX_PATH];
-    UString rp;
-    if (::GetTempPathW(MAX_PATH, temp) != 0)
-    {
-      rp = temp;
-      rp += L"sss_batch_result_";
-      rp += effectiveSessionId;
-      rp += L".txt";
-      NFile::NDir::DeleteFileAlways(us2fs(rp));
-    }
-  }
+  else
+    SssRemoveBatchResultFile(effectiveSessionId);
   // **************** NanaZip Modification End ****************
-  MY_TRY_FINISH_VOID
+  return S_OK;
+  MY_TRY_FINISH
 }
 
 
@@ -875,7 +1117,9 @@ void TestArchives(const UStringVector &arcPaths, bool hashMode, bool shellHostMo
     params += kArchiveTypeSwitch;
     params += "hash";
   }
-  ExtractGroupCommand(arcPaths, params, false, false, !shellHostMode, shellHostMode);
+  const HRESULT result = ExtractGroupCommand(arcPaths, params, false, false, !shellHostMode, shellHostMode);
+  if (FAILED(result) && !SssIsCancelled(result))
+    ErrorMessageHRESULT(result);
   MY_TRY_FINISH_VOID
 }
 
@@ -918,7 +1162,9 @@ void CalcChecksum(const UStringVector &paths,
     }
     */
   }
-  ExtractGroupCommand(paths, params, true, false, !shellHostMode, shellHostMode);
+  const HRESULT result = ExtractGroupCommand(paths, params, true, false, !shellHostMode, shellHostMode);
+  if (FAILED(result) && !SssIsCancelled(result))
+    ErrorMessageHRESULT(result);
   MY_TRY_FINISH_VOID
 }
 
@@ -930,7 +1176,7 @@ void Benchmark(bool totalMode)
     params += " -mm=*";
   AddLagePagesSwitch(params);
   HRESULT result = Call7zGui(params, false, NULL);
-  if (result != S_OK)
+  if (result != S_OK && !SssIsCancelled(result))
     ErrorMessageHRESULT(result);
   MY_TRY_FINISH_VOID
 }

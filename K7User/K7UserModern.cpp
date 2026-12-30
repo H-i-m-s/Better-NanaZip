@@ -11,6 +11,8 @@
 
 #include "K7UserPrivate.h"
 
+#include "K7UserModernTaskDialog.h"
+
 #include <Mile.Helpers.CppBase.h>
 
 #include <CommCtrl.h>
@@ -110,19 +112,19 @@ EXTERN_C int WINAPI K7UserModernMessageBoxW(
 
     int ButtonID = 0;
 
-    HRESULT hr = ::TaskDialogIndirect(
+    HRESULT hr = K7UserModernTaskDialogInternal::Invoke(
         &TaskDialogConfig,
         &ButtonID,
         nullptr,
         nullptr);
 
-    if (0 == ButtonID)
+    if (FAILED(hr) || 0 == ButtonID)
     {
-        // According to the documentation of TaskDialogIndirect, if the function
-        // fails, the value pointed to by pnButton will be set to zero. To
-        // follow the ABI of MessageBoxW, we will return zero in this case and
-        // set TaskDialogIndirect's HRESULT code to the last error code.
-        ::SetLastError(hr);
+        // TaskDialogIndirect is unavailable or the call failed. Fall back to
+        // the original message box implementation. A dialog cancelled by the
+        // user succeeds with IDCANCEL, so it does not trigger this fallback
+        // and the message box will not be shown a second time.
+        return ::OriginalMessageBoxW(hWnd, lpText, lpCaption, uType);
     }
 
     return ButtonID;

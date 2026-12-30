@@ -38,6 +38,7 @@
 // **************** NanaZip Modification Start ****************
 #include <CommCtrl.h>
 #pragma comment(lib,"comctl32.lib")
+#include <K7UserModernTaskDialog.h>
 #include <string>
 #include <vector>
 // **************** NanaZip Modification End ****************
@@ -879,11 +880,19 @@ void CPanel::FoldersHistory()
     TaskDialogConfig.cxWidth = 300;
     int ButtonID = 0;
     int RadioButtonID = 0;
-    ::TaskDialogIndirect(
+    HRESULT TaskDialogResult = K7UserModernTaskDialogInternal::Invoke(
         &TaskDialogConfig,
         &ButtonID,
         &RadioButtonID,
         nullptr);
+    if (FAILED(TaskDialogResult))
+    {
+        // The folder history dialog is unavailable or failed to show. Report
+        // the failure with the existing localized error message box and do
+        // not navigate anywhere.
+        MessageBox_Error_HRESULT(TaskDialogResult);
+        return;
+    }
     if (IDOK == ButtonID &&
         0 <= RadioButtonID &&
         FolderHistoryList.Size() > static_cast<unsigned>(RadioButtonID))

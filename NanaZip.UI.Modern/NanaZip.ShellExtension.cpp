@@ -463,10 +463,14 @@ namespace NanaZip::ShellExtension
             case CommandID::ExtractHereSmartDelete:
             case CommandID::ExtractTo:
             {
+                // **************** SSS Modification Start ****************
+                // Nothing to extract (empty selection, folders only, or files
+                // that are not archives): report failure, not a fake S_OK.
                 if (!NeedExtract)
                 {
-                    break;
+                    return E_INVALIDARG;
                 }
+                // **************** SSS Modification End ****************
 
                 std::wstring Folder = BaseFolder;
                 if (this->m_CommandID != CommandID::ExtractHere &&
@@ -476,7 +480,10 @@ namespace NanaZip::ShellExtension
                     Folder += SpecFolder;
                 }
 
-                ExtractArchives(
+                // **************** SSS Modification Start ****************
+                // Propagate the launch failure of 7zG instead of always
+                // returning S_OK to the shell.
+                const HRESULT hr = ExtractArchives(
                     FileNames,
                     Folder.c_str(),
                     (this->m_CommandID == CommandID::Extract),
@@ -494,6 +501,11 @@ namespace NanaZip::ShellExtension
                     UString(), // passwordSessionId
                     (this->m_CommandID == CommandID::ExtractHereSmartDelete), // forceDeleteAfter
                     true); // shellHostMode: runs on the explorer.exe UI thread
+                if (FAILED(hr))
+                {
+                    return hr;
+                }
+                // **************** SSS Modification End ****************
 
                 break;
             }
